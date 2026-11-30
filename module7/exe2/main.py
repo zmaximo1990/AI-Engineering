@@ -18,33 +18,38 @@ class TaskRequest(BaseModel):
 
 @app.post("/process")
 async def create_task(request: TaskRequest):
-    """
-    TODO: 
-    1. Generar un job_id único.
-    2. Guardar en Redis el estado inicial (status: pending).
-    3. Poner el job_id en la lista (cola) de Redis para que el worker lo vea.
-    4. Retornar el job_id al cliente inmediatamente.
-    """
-    pass
+    """Encola la consulta y devuelve el job_id sin esperar el procesamiento."""
+    job_id = str(uuid.uuid4())
+    payload = {"status": "pending", "query": request.query, "result": None}
+    # El estado se persiste antes de encolar: si el worker gana la carrera,
+    # el cliente no consulta un job que todavía no existe.
+    await redis_client.set(f"{STATUS_PREFIX}{job_id}", json.dumps(payload))
+    await redis_client.rpush(QUEUE_NAME, job_id)
+    return {"job_id": job_id, "status": "pending"}
 
 @app.get("/status/{job_id}")
 async def get_status(job_id: str):
-    """
-    TODO: Consultar el estado y resultado del job_id en Redis.
-    """
-    pass
+    """Devuelve el JSON de estado del job, o 404 si no existe."""
+    raw = await redis_client.get(f"{STATUS_PREFIX}{job_id}")
+    if raw is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return json.loads(raw)
 
 async def task_worker():
-    """
-    TODO: Implementar un bucle infinito que:
-    1. Extraiga job_ids de la cola usando blpop.
-    2. Simule el procesamiento de LangGraph (asyncio.sleep).
-    3. Actualice el estado en Redis a 'completed' con el resultado final.
-    """
+    """Saca jobs de la cola, simula el grafo y guarda el resultado en Redis."""
     print("Worker iniciado...")
     while True:
-        # Implementar lógica de consumo aquí
-        await asyncio.sleep(1)
+        item = await redis_client.blpop(QUEUE_NAME, timeout=0)
+        _, job_id = item
+        key = f"{STATUS_PREFIX}{job_id}"
+        raw = await redis_client.get(key)
+        data = json.loads(raw) if raw else {"query": None, "result": None}
+        data["status"] = "processing"
+        await redis_client.set(key, json.dumps(data))
+        await asyncio.sleep(5)
+        data["status"] = "completed"
+        data["result"] = f"Procesado: {data.get('query')}"
+        await redis_client.set(key, json.dumps(data))
 # El worker arranca junto con la API, en el mismo event loop que usa uvicorn
 @app.on_event("startup")
 async def start_worker():
